@@ -20,3 +20,5 @@ scratch/hints_v1_runs/
 # stage-2 REPL's nominal output dir, created by web_client/engine.py)
 web_client/outputs/
 __pycache__/
+logs_nickname_audit.log
+scratch/nickname_audit.jsonl

@@ -1,0 +1,496 @@
+from dataclasses import dataclass, field
+from collections import defaultdict
+from typing import Callable, Optional
+import argparse
+import random
+import re
+
+# ---------------------------------------------------------------------------
+# Genshin text normalization (opt-in)
+#
+# The Genshin filelist keeps the game's markup verbatim.  Voice actors do not
+# read that markup, so transcripts destined for a TTS dataset should be
+# cleaned first.  Everything below is opt-in: attach
+# ``text_transform=genshin_text_normalizer()`` to a Criterion and only lines
+# selected by that criterion are touched.  All other datasets keep working
+# exactly as before.
+# ---------------------------------------------------------------------------
+
+# {F#...}{M#...} (or the reverse order) - "branch" is the character after '{'.
+GENDER_TAG_RE = re.compile(r'\{([FM])#', re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r'\{[^{}]*\}')
+# {RUBY#[D]Turnfire} / {RUBY#[S]Iudex} - a ruby annotation printed *above* the
+# surrounding word, which is the text actually spoken ("Mal{RUBY#[D]Turnfire}ipo"
+# is said "Malipo").  Remove the block, keep the word around it.
+RUBY_RE = re.compile(r'\{RUBY#(?:\[[A-Za-z]+\])?[^{}]*\}')
+# {REALNAME[ID(1)|HOSTONLY(true)]} - a player-chosen name, not spoken.
+REALNAME_RE = re.compile(r'\{REALNAME\[[^{}]*\]\}')
+# {SPRITE_PRESET#1108} - inline icon, nothing to say.
+SPRITE_RE = re.compile(r'\{SPRITE_PRESET#[^{}]*\}')
+# <color=#37FFFF>...</color> and friends.
+TAG_RE = re.compile(r'</?(?:color|i|b|u|s|br|size|center)(?:=[^>]*)?>')
+# <color=#37FFFF>Paimon: </color> at the start of multi-speaker lines.
+SPEAKER_LABEL_RE = re.compile(r'<color=[^>]*>[^<>]{1,40}?:\s*</color>')
+
+
+def split_record(line: str, max_fields: int = 3) -> list[str]:
+    """Split a ``path|label|text`` record on pipes that are outside ``{...}``.
+
+    Genshin speaker/path names can contain placeholders that include a pipe,
+    e.g. ``GENSHIN_DATA/#{REALNAME[ID(1)|HOSTONLY(true)]}_English__418.wav``.
+    A plain ``str.split('|')`` shreds those records (broken audio path *and*
+    broken transcription), so brace-aware splitting is required for Genshin.
+    """
+    fields: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for ch in line.strip():
+        if ch == '{':
+            depth += 1
+        elif ch == '}' and depth:
+            depth -= 1
+        if ch == '|' and depth == 0 and len(fields) < max_fields - 1:
+            fields.append(''.join(current))
+            current = []
+        else:
+            current.append(ch)
+    fields.append(''.join(current))
+    return fields
+
+
+def _take_brace_block(text: str, start: int) -> "tuple[Optional[str], int]":
+    """Return ``(body, end)`` for the ``{...}`` block starting at ``start``.
+
+    ``body`` excludes the outer braces and ``end`` is the index just past the
+    closing brace.  Unterminated blocks return ``(None, len(text))``.
+    Nested braces are handled, though current Genshin data has none.
+    """
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i], i + 1
+    return None, len(text)
+
+
+def _resolve_gender_tags(text: str, gender: str, missing: str) -> str:
+    """Keep one branch of each ``{F#...}{M#...}`` pair.
+
+    The data uses both ``{F#..}{M#..}`` and ``{M#..}{F#..}``; sometimes only a
+    single branch exists (e.g. ``{F#s}he`` with no male variant).
+    ``gender`` is ``'male'`` or ``'female'``; ``missing`` decides what to do
+    with unpaired branches (``'keep'`` keeps the text that is there,
+    ``'remove'`` drops it).
+    """
+    home = 'F' if gender.lower().startswith('f') else 'M'
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        match = GENDER_TAG_RE.match(text, i)
+        if not match:
+            out.append(text[i])
+            i += 1
+            continue
+
+        body, end = _take_brace_block(text, i)
+        if body is None:  # unterminated - leave the rest untouched
+            out.append(text[i:])
+            break
+
+        # body looks like "F#her", so the payload starts at index 2
+        branch = match.group(1).upper()
+        chosen = body[2:] if branch == home else None
+        i = end
+
+        # Complementary branch glued directly onto this one?
+        nxt = GENDER_TAG_RE.match(text, end)
+        if nxt and nxt.group(1).upper() != branch:
+            paired_body, paired_end = _take_brace_block(text, end)
+            if paired_body is not None:
+                if chosen is None:
+                    chosen = paired_body[2:]
+                i = paired_end
+
+        if chosen is None:  # gender without a counterpart
+            chosen = body[2:] if missing == 'keep' else ''
+        out.append(chosen)
+    return ''.join(out)
+
+
+def normalize_genshin_text(
+    text: str,
+    *,
+    gender: str = 'male',
+    player_name: str = 'Traveler',
+    realname: Optional[str] = None,
+    missing_gender: str = 'keep',
+    strip_speaker_labels: bool = False,
+    drop_unresolved: bool = True,
+) -> Optional[str]:
+    """Convert one Genshin transcription into plain spoken text.
+
+    Handled quirks:
+
+    * leading ``#`` (the dataset's markup escape marker, e.g. ``"##@&%*!"``)
+    * ``{NICKNAME}`` -> ``player_name`` (the voice says "Traveler")
+    * ``{F#..}{M#..}`` / ``{M#..}{F#..}`` -> one branch (default male)
+    * ``{REALNAME[...]}`` -> ``realname`` (unset = unresolved, see below)
+    * ``{RUBY#[D]Text}`` / ``{RUBY#[S]Text}`` -> removed (alternate reading only;
+      the spoken word is the text surrounding the tag)
+    * ``{SPRITE_PRESET#1108}`` -> removed
+    * ``<color=...>``/``</color>`` and other rich-text tags -> removed
+    * literal ``\\n`` used by multi-speaker lines -> space
+    * optional removal of ``<color=...>Paimon: </color>`` speaker prefixes
+
+    Returns ``None`` when ``drop_unresolved`` is set and unknown ``{...}``
+    markup remains (the line cannot be voiced verbatim); otherwise the
+    leftover markup is stripped.
+    """
+    if not text:
+        return ''
+
+    text = text.strip()
+    # A single leading '#' is a markup escape, not spoken text.
+    if text.startswith('#'):
+        text = text[1:]
+
+    if strip_speaker_labels:
+        text = SPEAKER_LABEL_RE.sub(' ', text)
+
+    text = _resolve_gender_tags(text, gender, missing_gender)
+    text = text.replace('{NICKNAME}', player_name)
+    if realname is not None:
+        text = REALNAME_RE.sub(realname, text)
+    text = RUBY_RE.sub('', text)
+    text = SPRITE_RE.sub('', text)
+
+    if PLACEHOLDER_RE.search(text):
+        if drop_unresolved:
+            return None
+        text = PLACEHOLDER_RE.sub('', text)
+
+    text = TAG_RE.sub('', text)
+    text = text.replace('\\n', ' ')  # literal backslash-n, not a newline
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
+
+def genshin_text_normalizer(**kwargs) -> Callable[[str], Optional[str]]:
+    """Return a drop-in ``text_transform`` for :func:`normalize_genshin_text`.
+
+    Any keyword argument accepted by :func:`normalize_genshin_text` can be
+    passed here, e.g.::
+
+        normalize = genshin_text_normalizer(gender='female',
+                                            player_name='Lumine')
+        Criterion(char='Paimon_English', filelist='genshin_list.txt',
+                  text_transform=normalize)
+    """
+    def normalize(text: str) -> Optional[str]:
+        return normalize_genshin_text(text, **kwargs)
+
+    return normalize
+
+
+@dataclass
+class Criterion:
+    char : str
+    filelist : str
+    excl_terms : list[str] = field(default_factory=list)
+    incl_terms : list[str] = field(default_factory=list)
+    req_terms : list[str] = field(default_factory=list)
+    max_lines_override : int = None
+    relabel_char : str = None
+    # Optional per-criterion cleanup for the transcription.  Returns the new
+    # text, or None to drop the line.  Left as None, nothing changes.
+    text_transform : Optional[Callable[[str], Optional[str]]] = None
+
+def get_chars(filelist: str,
+              split_fields: Callable[[str], list[str]] = None) -> list[str]:
+    with open(filelist, encoding='utf-8') as f:
+        lines = f.readlines()
+    s = set()
+    for line in lines:
+        parts = split_fields(line) if split_fields else line.strip().split('|')
+        if len(parts) > 1:
+            s.add(parts[1])
+    return list(s)
+
+def process_criteria_optimized(
+    criteria: list[Criterion],
+    out_file: str,
+    n_max_lines: int = None,
+    seed: int = 42,
+    split_fields: Callable[[str], list[str]] = None
+):
+    """Optimized version that processes each file only once
+
+    ``split_fields`` optionally replaces the plain ``'|'`` split (e.g. with
+    :func:`split_record` for Genshin, whose paths contain pipes inside
+    ``{...}`` placeholders).  Default ``None`` keeps the old behaviour.
+    """
+    random.seed(seed)
+    spk_map = {i: c.char for i, c in enumerate(criteria)}
+    
+    # Group criteria by filelist to process each file only once
+    file_to_criteria = defaultdict(list)
+    for i, c in enumerate(criteria):
+        file_to_criteria[c.filelist].append((i, c))
+    
+    # Collect all matching lines for each criterion
+    criterion_lines = defaultdict(list)
+    
+    # Process each file once
+    for filelist, criteria_group in file_to_criteria.items():
+        print(f"Processing file: {filelist}")
+        
+        with open(filelist, encoding='utf-8') as f_in:
+            lines = f_in.readlines()
+        
+        # Process each line against all criteria for this file
+        for line in lines:
+            line = line.strip()
+            if '|' not in line:
+                continue
+            
+            spl = split_fields(line) if split_fields else line.split('|', 3)
+            if len(spl) < 3:
+                continue
+            
+            line_file, char, transcr = spl[0], spl[1], spl[2]
+            
+            # Check against all criteria that use this file
+            for crit_idx, c in criteria_group:
+                if char != c.char:
+                    continue
+                
+                # Pre-compute term sets for faster lookup
+                excl_set = set(c.excl_terms) if c.excl_terms else set()
+                incl_set = set(c.incl_terms) if c.incl_terms else set()
+                req_set = set(c.req_terms) if c.req_terms else set()
+                
+                # Short-circuit evaluation for term checks
+                if excl_set and any(term in line for term in excl_set):
+                    continue
+                if incl_set and not any(term in line for term in incl_set):
+                    continue
+                if req_set and not all(term in line for term in req_set):
+                    continue
+                
+                # Optional per-criterion transcript cleanup.  Term filters above
+                # still see the raw line, so transforms cannot change which
+                # lines match - only the text that is written out.
+                transcr_out = transcr
+                if c.text_transform is not None:
+                    transcr_out = c.text_transform(transcr)
+                    if transcr_out is None:
+                        continue
+                
+                criterion_lines[crit_idx].append((line_file, crit_idx, transcr_out))
+    
+    # Shuffle and write results
+    with open(out_file, 'w', encoding='utf-8') as f_out:
+        for i, c in enumerate(criteria):
+            max_lines = c.max_lines_override if c.max_lines_override is not None else n_max_lines
+            
+            lines = criterion_lines[i]
+            random.shuffle(lines)
+            
+            # Write up to max_lines
+            count = min(len(lines), max_lines) if max_lines is not None else len(lines)
+            for j in range(count):
+                line_file, crit_idx, transcr = lines[j]
+                f_out.write(f'{line_file}|{crit_idx}|{transcr}\n')
+            
+            if count > 0:
+                print(f"Char {c.char}: wrote {count} lines")
+    
+    return spk_map
+
+def process_criteria(
+    criteria: list[Criterion],
+    out_file: str,
+    n_max_lines: int = None,
+    seed: int = 42
+):
+    """Original implementation kept for compatibility"""
+    random.seed(seed)
+    spk_map = {i: c.char for i, c in enumerate(criteria)}
+    
+    with open(out_file, 'w', encoding='utf-8') as f_out:
+        for i, c in enumerate(criteria):
+            print("Processing char", c.char)
+            
+            # Pre-compute term sets for faster lookup
+            excl_set = set(c.excl_terms) if c.excl_terms else set()
+            incl_set = set(c.incl_terms) if c.incl_terms else set()
+            req_set = set(c.req_terms) if c.req_terms else set()
+            
+            max_lines = c.max_lines_override if c.max_lines_override is not None else n_max_lines
+            
+            with open(c.filelist, encoding='utf-8') as f_in:
+                lines = f_in.readlines()
+            
+            random.shuffle(lines)
+            lines_count = 0
+            
+            for line in lines:
+                if max_lines is not None and lines_count >= max_lines:
+                    break
+                
+                line = line.strip()
+                if '|' not in line:
+                    continue
+                
+                spl = line.split('|', 2)
+                if len(spl) < 2:
+                    continue
+                
+                line_file, char = spl[0], spl[1]
+                
+                if char != c.char:
+                    continue
+                
+                # Short-circuit evaluation for term checks
+                if excl_set and any(term in line for term in excl_set):
+                    continue
+                if incl_set and not any(term in line for term in incl_set):
+                    continue
+                if req_set and not all(term in line for term in req_set):
+                    continue
+                
+                f_out.write(f'{line_file}|{i}\n')
+                lines_count += 1
+    
+    return spk_map
+
+def anchor_recipe(char):
+    process_criteria(
+        [
+        Criterion(
+            char=f'{char}_Sing', filelist='ppp_sing_filelist.txt',
+            excl_terms=['Studio Recording', '_Very Noisy_']),
+        Criterion(
+            char=f'{char}_Sing', filelist='ppp_sing_filelist.txt', 
+            req_terms=['Studio Recording']),
+        Criterion(
+            char=char, filelist='ppp_filelist.txt', 
+                excl_terms=['_Noisy_', '_Very Noisy_', 'CAUTION']),
+        Criterion(
+            char='me', filelist='me_filelist.txt', max_lines_override=500),
+        Criterion( # Anchor speaker
+            char='ex02', filelist='expresso_read_filelist.txt', excl_terms=['longform'], max_lines_override=500),
+        Criterion( # Anchor speaker
+            char='ex04', filelist='expresso_read_filelist.txt', excl_terms=['longform'], max_lines_override=500),
+        ],
+        out_file = f'{char.lower().replace(" ", "_")}_anchor.txt'
+    )
+
+def no_anchor_recipe(char):
+    process_criteria(
+        [
+        Criterion(
+            char=f'{char}_Sing', filelist='ppp_sing_filelist.txt',
+            excl_terms=['Studio Recording', '_Very Noisy_']),
+        Criterion(
+            char=f'{char}_Sing', filelist='ppp_sing_filelist.txt', 
+            req_terms=['Studio Recording']),
+        Criterion(
+            char=char, filelist='ppp_filelist.txt', 
+                excl_terms=['_Noisy_', '_Very Noisy_', 'CAUTION']),
+        ],
+        out_file = f'{char.lower().replace(" ", "_")}_no_anchor.txt'
+    )
+
+def gather_n_per_char(n, filelist, limit_n_char = None, **kwargs):
+    chars = get_chars(filelist)
+    criteria = []
+    n_char = 0
+
+    random.seed(42)
+    random.shuffle(chars)
+
+    for char in chars:
+        if limit_n_char is not None and n_char > limit_n_char:
+            break
+        criterion = Criterion(
+            char=char, filelist=filelist, max_lines_override=n, **kwargs)
+        criteria.append(criterion)
+        n_char = n_char + 1
+
+    return criteria
+
+def genshin(
+    out_file: str = 'genshin_full_eng_text.txt',
+    gender: str = 'male',
+    player_name: str = 'Traveler',
+    realname: Optional[str] = None,
+    strip_speaker_labels: bool = False,
+    drop_unresolved: bool = True,
+):
+    """Gather English Genshin lines with the game markup normalised away."""
+    transform = genshin_text_normalizer(
+        gender=gender,
+        player_name=player_name,
+        realname=realname,
+        strip_speaker_labels=strip_speaker_labels,
+        drop_unresolved=drop_unresolved,
+    )
+    # Brace-aware splitting keeps paths such as
+    # "GENSHIN_DATA/#{REALNAME[ID(1)|HOSTONLY(true)]}_English__418.wav" intact.
+    chars = get_chars('genshin_list.txt', split_fields=split_record)
+    chars = [c for c in chars if 'English' in c]
+    crits = [
+        Criterion(char=c, filelist='genshin_list.txt', text_transform=transform)
+        for c in chars
+    ]
+    process_criteria_optimized(
+        crits, out_file=out_file, split_fields=split_record)
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        description='Build a plain-text Genshin filelist from genshin_list.txt.')
+    parser.add_argument('--out', default='genshin_full_eng_text.txt',
+                        help='output filelist (default: %(default)s)')
+    parser.add_argument('--gender', choices=['male', 'female'], default='male',
+                        help='which {F#...}/{M#...} branch to keep (default: male)')
+    parser.add_argument('--player-name', default='Traveler',
+                        help='replacement for {NICKNAME} (default: %(default)s)')
+    parser.add_argument('--realname', default=None,
+                        help='replacement for {REALNAME[...]}; '
+                             'unset means those lines are dropped')
+    parser.add_argument('--strip-speaker-labels', action='store_true',
+                        help='remove "<color=...>Paimon:</color>" prefixes from '
+                             'multi-speaker lines')
+    parser.add_argument('--keep-unresolved', action='store_true',
+                        help='keep lines with unknown {markup} (markup is '
+                             'stripped instead of dropping the line)')
+    args = parser.parse_args(argv)
+
+    genshin(
+        out_file=args.out,
+        gender=args.gender,
+        player_name=args.player_name,
+        realname=args.realname,
+        strip_speaker_labels=args.strip_speaker_labels,
+        drop_unresolved=not args.keep_unresolved,
+    )
+
+
+# if __name__ == '__main__':
+    # main()
+
+def mlp_main():
+    chars = ['Twilight', 'Rainbow', 'Applejack', 'Rarity', 'Fluttershy', 'Pinkie',
+    'Spike', 'Apple Bloom', 'Scootaloo', 'Sweetie Belle', 'Diamond Tiara',
+    'Celestia', 'Luna', 'Cadance', 'Sunset Shimmer', 'Starlight', 'Trixie', 'Chrysalis',
+    'Cozy Glow', 'Big Mac', 'Discord', 'Shining Armor', 'Sunburst', 'Thorax', 'Tirek']
+    crits = [Criterion(char=c, filelist='ppp_filelist.txt', 
+        excl_terms=['_Very Noisy_', 'CAUTION']) for c in chars]
+    process_criteria_optimized(crits, out_file='mlp_main.txt')
+
+mlp_main()

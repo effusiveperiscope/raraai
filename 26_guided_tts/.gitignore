@@ -7,3 +7,7 @@ plans/
 # derived by scratch/fit_intensity_stats.py
 intensity_stats.json
 samples/
+plans_ctc*/
+plans_ctc_val/
+plans_ctc_ends/
+plans_qwen/

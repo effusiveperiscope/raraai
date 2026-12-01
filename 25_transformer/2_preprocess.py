@@ -270,7 +270,8 @@ def process_filelist(filelist_path,
     val_fraction=0.05, output_dir='data/preprocessed', shuffle_seed=42,
     skip_if_one_exists=False, checkpoint_path=None, config_path='configs/base.yaml',
     device=None, speaker_map_path=None, min_rms_db=DEFAULT_MIN_RMS_DB,
-    min_speech_frac=0.0, only=None, force=False, phones_from='aligner'):
+    min_speech_frac=0.0, only=None, force=False, phones_from='aligner',
+    write_filelists=True):
     """Extract stage-2 (phone_ids, spec_codes, pitch_codes) for a filelist.
 
     The three tensors are produced by independent stages, and each one is
@@ -601,6 +602,11 @@ def process_filelist(filelist_path,
             'nothing to write to train_stage2.txt / val_stage2.txt. Lower '
             '--min_rms_db (or pass "--min_rms_db none" to disable the silence '
             'filter) and re-run.')
+    if not write_filelists:
+        # Surgical rebuild: the caller is updating a subset of an existing
+        # corpus and must not overwrite that corpus's train/val split.
+        return
+
     n_valid = len(new_lines)
     if val_fraction > 0 and n_valid > 1:
         val_size = max(1, int(n_valid * val_fraction))
@@ -639,6 +645,9 @@ if __name__ == '__main__':
     parser.add_argument('--force', action='store_true',
         help='rebuild the --only tensors even if --skip_existing would reuse '
              'them (with --skip_existing alone nothing is ever overwritten)')
+    parser.add_argument('--no-filelists', action='store_true',
+        help='do not write train_stage2.txt / val_stage2.txt into --output_dir '
+             '(use when rebuilding a subset of an existing corpus)')
     parser.add_argument('--phones_from', type=str, default='aligner',
         choices=['aligner', 'transcript'],
         help='how phone_ids are produced: "aligner" (default) phonemizes the '
@@ -685,4 +694,5 @@ if __name__ == '__main__':
         only=args.only,
         force=args.force,
         phones_from=args.phones_from,
+        write_filelists=not args.no_filelists,
     )

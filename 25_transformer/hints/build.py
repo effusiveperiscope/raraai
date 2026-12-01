@@ -888,6 +888,10 @@ def main(argv=None) -> int:
                         "%(default)s); must match transformer.hint_pitch_anchors")
     p.add_argument("--config", default="configs/base.yaml",
                    help="stage-1 config, used by --words (frame rate, hp)")
+    p.add_argument("--allow-dropped-words", action="store_true",
+                   help="accept a word alignment whose aligned item count is "
+                        "one short of the transcript's, as long as the phone "
+                        "sequence matches exactly (repair passes only)")
     p.add_argument("--force", action="store_true",
                    help="with --skip-existing --words: recompute the word "
                         "fields even if the .cond already has them")
@@ -1139,6 +1143,7 @@ def main(argv=None) -> int:
     # ``phone_word_idx`` lines up with them.
     n_word_failed = 0
     n_word_mismatch = 0
+    n_word_relaxed = 0
     code_fps = None
     word_jobs = [r for r in todo if args.words and r["text"] and r["wave"]]
     # Clips that need no alignment are finished now -- write them before the
@@ -1174,6 +1179,17 @@ def main(argv=None) -> int:
                 errs[f"words: {str(exc).splitlines()[0][:160]}"] += 1
                 flush(r)            # keep this clip's clip-level hints
                 continue
+            if word_idx is None and args.allow_dropped_words:
+                # The hard invariant is flat(phones) == stored phone_ids; the
+                # strict call additionally requires one aligned item per text
+                # word.  When a single word cannot be aligned (very short
+                # interjection, or text that ends mid-phrase), retry without
+                # that check: the timings stay right, only word *identity* for
+                # the dropped item is lost.  Opt-in, for repair passes.
+                word_idx = fe.word_index_for_phones(stored_ids, word_items,
+                                                    text=None)
+                if word_idx is not None:
+                    n_word_relaxed += 1
             if word_idx is None:
                 n_word_mismatch += 1
                 flush(r)

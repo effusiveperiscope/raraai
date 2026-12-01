@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
@@ -70,7 +71,36 @@ SPEC_FLOOR = 1e-3
 ROOT = Path(__file__).resolve().parent
 INTENSITY_STATS = ROOT / "intensity_stats.json"
 #: Dataset cache layout; bump when the fields below or the derivation changes.
-PLAN_CACHE_VERSION = 1
+#: v3: `voiced` comes from the dense 100 Hz f0 (was all-True inside words) and
+#: the contour is slew-smoothed across voiced word boundaries.
+#: v4: `voiced` can instead be derived **lexically** from the g2pen token
+#: strings (``PLAN_VOICING=lex``), which is what an authored/predicted plan can
+#: actually emit; ``PLAN_SMOOTH=0`` disables the contour smoothing so the two
+#: halves of the v29 change can be measured separately.
+PLAN_CACHE_VERSION = 4
+#: 3-tap contour smoothing passes over voiced neighbours (~10 ms each).
+PITCH_SMOOTH_PASSES = 2
+#: Where `voiced` comes from: ``f0`` (the clip's dense f0 -- accurate but only
+#: available for a reference recording), ``lex`` (phoneme identity, i.e. what a
+#: planner can emit), or ``all`` (v2 behaviour: every in-word subframe voiced).
+PLAN_VOICING = os.environ.get("PLAN_VOICING", "f0").strip().lower()
+PLAN_SMOOTH = os.environ.get("PLAN_SMOOTH", "1") != "0"
+#: ARPAbet classes for lexical voicing.  Anything not listed as unvoiced is
+#: voiced; punctuation/unknown symbols are unvoiced (no glottal source).
+UNVOICED_SYMBOLS = frozenset({"P", "T", "K", "F", "TH", "S", "SH", "CH", "HH"})
+_ARPABET_SYMBOLS = ("AA", "AE", "AH", "AO", "AW", "AY", "B", "CH", "D", "DH",
+                    "EH", "ER", "EY", "F", "G", "HH", "IH", "IY", "JH", "K",
+                    "L", "M", "N", "NG", "OW", "OY", "P", "R", "S", "SH", "T",
+                    "TH", "UH", "UW", "V", "W", "Y", "Z", "ZH")
+#: Use the optional ``word_end_f`` sidecar fields (explicit inter-word pauses).
+#: Off by default: the renderer was trained with start-to-start word spans, so
+#: explicit pauses are out of distribution until a retrain (measured: v18
+#: zero-shot 21.5 % with CTC starts vs 30.2 % with starts+ends).  Enable with
+#: ``PLAN_USE_WORD_ENDS=1``.
+USE_WORD_ENDS = os.environ.get("PLAN_USE_WORD_ENDS", "0") == "1"
+#: Ignore the word_timing sidecars entirely (rebuild the Qwen-timing baseline
+#: cache for A/B comparisons) with ``PLAN_IGNORE_WORD_TIMING=1``.
+IGNORE_WORD_TIMING = os.environ.get("PLAN_IGNORE_WORD_TIMING", "0") == "1"
 #: Per-code-frame conditioning built from the plan (order is part of the API).
 FRAME_FEATURES = ("pitch_st", "voiced_frac", "word_db", "register_st",
                   "intensity_rel", "is_silence")
@@ -408,6 +438,116 @@ def _allocate_min(total: int, mins: Sequence[int],
     return mins + add
 
 
+_VOCAB_SYMBOLS: list[list[str]] | None = None
+
+
+def _vocab_symbols() -> list[list[str]] | None:
+    """Token id -> ARPAbet symbol list, from the g2pen tokenizer's own vocab.
+
+    The vocabulary is a BPE merge over ARPAbet, so every id decodes to a string
+    like ``ĠAH0NDĠ`` or ``T``; a greedy longest-symbol parse recovers the phone
+    sequence.  Loaded once per process; ``None`` when the tokenizer is not
+    available (the caller then falls back to "all voiced", never to f0).
+    """
+    global _VOCAB_SYMBOLS
+    if _VOCAB_SYMBOLS is not None:
+        return _VOCAB_SYMBOLS
+    try:
+        from transformers import AutoTokenizer
+        tk = AutoTokenizer.from_pretrained("therealvul/g2pen_tokenizer_clean")
+        vocab = tk.get_vocab()                      # {token_str: id}
+        table: list[list[str]] = [[] for _ in range(len(tk))]
+        for s, i in vocab.items():
+            i = int(i)
+            if not 0 <= i < len(table):
+                continue
+            core = "".join(ch for ch in s if ch.isalpha()).upper()
+            syms, p = [], 0
+            while p < len(core):
+                for cand in _ARPABET_SYMBOLS:           # longest first
+                    if core.startswith(cand, p):
+                        syms.append(cand)
+                        p += len(cand)
+                        break
+                else:
+                    p += 1
+            table[i] = syms
+        _VOCAB_SYMBOLS = table
+    except Exception as exc:  # noqa: BLE001
+        print(f"plan: lexical voicing unavailable ({exc}); using all-voiced")
+        _VOCAB_SYMBOLS = []
+    return _VOCAB_SYMBOLS
+
+
+def _lexical_voicing(phone_ids: np.ndarray, phone_word: np.ndarray,
+                     word_start: np.ndarray, word_dur: np.ndarray,
+                     phone_dur: np.ndarray, n100: int) -> np.ndarray | None:
+    """``(n100,)`` voicing from the phoneme identity alone.
+
+    The token grid (``phone_dur``) is a uniform split of the word, so the
+    symbols of each token are given equal shares of the token's subframes --
+    the same coarse assumption the timing already makes (there is no phone-level
+    alignment).  This is the planner-emittable counterpart of the f0-derived
+    mask: no reference audio, only the text.
+    """
+    table = _vocab_symbols()
+    if not table:
+        return None
+    out = np.zeros(n100, dtype=bool)
+    W = int(word_start.size)
+    n_phone = int(phone_ids.size)
+    order = np.argsort(phone_word, kind="stable")
+    p = 0
+    for w in range(W):
+        f = 4 * int(word_start[w])
+        end = f + 4 * int(word_dur[w])
+        for _ in range(int((phone_word == w).sum())):
+            if p >= n_phone:
+                break
+            tok = int(phone_ids[order[p]])
+            d = int(phone_dur[order[p]])
+            p += 1
+            if d <= 0 or f >= end:
+                continue
+            d = min(d, end - f)
+            syms = table[tok] if 0 <= tok < len(table) else []
+            if not syms:
+                # punctuation / unknown: no glottal source
+                f += d
+                continue
+            bounds = np.round(np.linspace(0, d, len(syms) + 1)).astype(int)
+            for s, sym in enumerate(syms):
+                a, b = f + int(bounds[s]), f + int(bounds[s + 1])
+                if b > a:
+                    out[a:b] = sym not in UNVOICED_SYMBOLS
+            f += d
+    return out
+
+
+def _smooth_voiced(pitch: np.ndarray, voiced: np.ndarray,
+                   passes: int = 2) -> np.ndarray:
+    """3-tap [1/4, 1/2, 1/4] smoothing that never crosses an unvoiced sample.
+
+    ``pitch``/``voiced`` are the 100 Hz arrays.  Averaging only where both
+    neighbours are voiced keeps an unvoiced gap as a hard edge (there is no
+    contour there to smooth), while turning a +7 st word-boundary step inside a
+    voiced run into a ~40 ms slope.
+    """
+    p = np.asarray(pitch, dtype=np.float32).copy()
+    v = np.asarray(voiced, dtype=bool)
+    if p.size < 3 or not v.any():
+        return p
+    for _ in range(max(0, int(passes))):
+        sm = p.copy()
+        mid = v[:-2] & v[2:]
+        if not mid.any():
+            break
+        idx = np.where(mid)[0] + 1
+        sm[idx] = (0.25 * p[idx - 1] + 0.5 * p[idx] + 0.25 * p[idx + 1])
+        p = np.where(v, sm, p)
+    return p
+
+
 def _anchors(cond: dict, w: int, n_anchor: int) -> tuple[np.ndarray, np.ndarray, int]:
     """``(positions, semitones, n_valid)`` for one word.
 
@@ -417,6 +557,10 @@ def _anchors(cond: dict, w: int, n_anchor: int) -> tuple[np.ndarray, np.ndarray,
     """
     voiced_arr = cond.get("pitch_word_voiced")
     voiced = True if voiced_arr is None else bool(_as_1d(voiced_arr)[w])
+    if cond.get("pitch_anchors_source") == "word_timing":
+        # The sidecar's anchors were fitted to the *new* spans, so their `n`
+        # already encodes voiced/unvoiced; the .cond flag is about the old span.
+        voiced = True
     if not voiced:
         return np.array([0.0]), np.array([0.0]), 0
     if "pitch_anchors_st" in cond and "pitch_anchor_n" in cond:
@@ -451,6 +595,7 @@ def _interp_anchor(st: np.ndarray, pos: np.ndarray, n: int, n_sample: int) -> np
 
 def plan_from_cond(cond: dict, phone_ids, n_frames: int, *,
                    spec: Optional[np.ndarray] = None,
+                   f0: Optional[np.ndarray] = None,
                    min_pause: int = MIN_PAUSE_F,
                    speaker: int = -1,
                    intensity_ref: Optional[float] = None,
@@ -488,6 +633,11 @@ def plan_from_cond(cond: dict, phone_ids, n_frames: int, *,
     starts = np.asarray(cond["word_start_f"]).reshape(-1).astype(np.int64)
     slots = np.asarray(cond["word_slot_f"]).reshape(-1).astype(np.int64)
     W = int(starts.size)
+    ends_all = None
+    if cond.get("word_end_f") is not None:
+        e = np.asarray(cond["word_end_f"]).reshape(-1).astype(np.int64)
+        if e.size == W:
+            ends_all = e
     if W == 0 or slots.size != W or pwi.size != n_phone:
         raise PlanError("word/phone field lengths disagree")
     if pwi.min() < 0 or pwi.max() >= W or np.any(np.diff(pwi) < 0):
@@ -525,7 +675,28 @@ def plan_from_cond(cond: dict, phone_ids, n_frames: int, *,
     word_dur = np.zeros(W, dtype=np.int64)
     pause = np.zeros(W, dtype=np.int64)
 
-    for gi, u in enumerate(uniq):
+    ends = None
+    if ends_all is not None:
+        e = ends_all[old_of]
+        mins = -(-counts // 4)
+        nxt = np.append(starts[1:], n)
+        if (np.all(np.diff(starts) > 0) and np.all(e >= starts)
+                and np.all(e <= nxt) and np.all(e - starts >= mins)):
+            ends = e
+
+    if ends is not None:
+        lead = int(min(max(starts[0], 0), n))
+        for w in range(W):
+            s0 = int(starts[w])
+            e0 = int(ends[w])
+            word_start[w] = s0
+            word_dur[w] = e0 - s0
+            nxt = int(starts[w + 1]) if w + 1 < W else n
+            pause[w] = max(0, nxt - e0)
+        if lead + int(word_dur.sum()) + int(pause.sum()) != n:
+            raise PlanError("explicit word ends do not partition the clip")
+    else:
+      for gi, u in enumerate(uniq):
         s = int(np.clip(u, 0, n))
         ext_end = int(np.clip(uniq[gi + 1], 0, n)) if gi + 1 < len(uniq) else n
         e = ext_end
@@ -576,6 +747,26 @@ def plan_from_cond(cond: dict, phone_ids, n_frames: int, *,
         register = float("nan")
     pitch = np.zeros(4 * n, dtype=np.float32)
     voiced = np.zeros(4 * n, dtype=bool)
+    # Voicing: the dense 100 Hz f0 is the truth, and it is what the stage-1
+    # pitch path actually sees.  Without it `voiced` was set to True over every
+    # word span, which made the 25 Hz `voiced_frac` frame feature exactly
+    # 1 - is_silence (measured: 383/400 val clips) -- a dead input column, and
+    # it asked the pitch heads to voice stop closures and fricatives.
+    voiced_ref = None
+    if PLAN_VOICING == "lex":
+        voiced_ref = _lexical_voicing(phone_ids, pwi, word_start, word_dur,
+                                      phone_dur, 4 * n)
+    elif PLAN_VOICING == "f0" and f0 is not None:
+        v = np.asarray(f0, dtype=np.float32).reshape(-1)
+        # The stored f0 is trimmed by up to 3 samples at the end (it is
+        # `4T - pad`), so require only "close enough" and repeat the last
+        # sample's voicing over the tail rather than rejecting the clip.
+        if v.size >= 4 * n - 8 and v.size > 0:
+            voiced_ref = np.zeros(4 * n, dtype=bool)
+            k = min(4 * n, v.size)
+            voiced_ref[:k] = v[:k] > 0.0
+            if k < 4 * n:
+                voiced_ref[k:] = bool(v[k - 1] > 0.0)
     for w in range(W):
         pos, st, n_a = _anchors(cond, int(old_of[w]), 0)
         if n_a == 0:
@@ -585,7 +776,19 @@ def plan_from_cond(cond: dict, phone_ids, n_frames: int, *,
         if n4 <= 0:
             continue
         pitch[s4:s4 + n4] = _interp_anchor(st, pos, n_a, n4)
-        voiced[s4:s4 + n4] = True
+        if voiced_ref is None:
+            voiced[s4:s4 + n4] = True
+        else:
+            voiced[s4:s4 + n4] = voiced_ref[s4:s4 + n4]
+
+    if voiced_ref is not None and PLAN_SMOOTH:
+        # The anchors are fitted per word and clamped inside the word, so two
+        # adjacent voiced words meet as a step (measured: +7.4 st across one
+        # 40 ms frame on Fischl "fated").  f0 cannot move that fast.  A 3-tap
+        # [1/4, 1/2, 1/4] kernel over voiced neighbours only (2 passes =
+        # ~20 ms) turns the step into a slope without moving either word's
+        # level and without bridging an unvoiced gap.
+        pitch = _smooth_voiced(pitch, voiced, passes=PITCH_SMOOTH_PASSES)
 
     # per-word level, dB re the clip's median word energy
     word_db = np.zeros(W, dtype=np.float32)
@@ -652,9 +855,13 @@ def frame_features(plan: "Plan") -> np.ndarray:
     voiced = plan.voiced.reshape(T, 4) if plan.voiced.size == 4 * T else None
     if pitch is not None:
         v = np.maximum(voiced, 0).astype(np.float32)
-        denom = np.maximum(v.sum(axis=1), 1)
-        out[:, 0] = (pitch * v).sum(axis=1) / denom
-        out[:, 1] = v.mean(axis=1)
+        vs = v.sum(axis=1)
+        # Mean over the voiced subframes of the frame; if the whole frame is
+        # unvoiced (a stop closure, or a whisper) fall back to the contour
+        # itself rather than 0 st, which would read as 100 Hz.
+        out[:, 0] = np.where(vs > 0, (pitch * v).sum(axis=1) / np.maximum(vs, 1),
+                             pitch.mean(axis=1))
+        out[:, 1] = vs / 4.0
     silence = np.ones(T, dtype=bool)
     for w in range(plan.n_words):
         s, d = int(plan.word_start[w]), int(plan.word_dur[w])
@@ -707,7 +914,14 @@ def load_plan_cache(path: Path | str, phone_ids, speaker: int = -1) -> Optional[
         return None
     try:
         with np.load(p, allow_pickle=False) as z:
-            if int(z["version"]) != PLAN_CACHE_VERSION:
+            if int(z["version"]) > PLAN_CACHE_VERSION:
+                # A newer cache was written by a newer plan.py: refuse it, the
+                # fields may genuinely differ.  Older entries are still
+                # internally consistent (they store their own `voiced`/`pitch`),
+                # so they load unchanged -- that is what keeps a historical
+                # baseline (v21 on plans_ctc) comparable after a derivation
+                # change.  Only a *new* build mixes versions, and
+                # `build_plan_cache.py` rewrites in place.
                 return None
             n_phone = int(z["n_phone"])
             if n_phone != int(np.asarray(phone_ids).size):
@@ -836,20 +1050,60 @@ def load_plan(phone_ids_path: Path | str, *,
     cond = torch.load(cond_path, map_location="cpu", weights_only=False)
     if not isinstance(cond, dict):
         raise PlanError(f"{cond_path} is not a dict")
+    # Optional word *ends* from a finer aligner (wav2vec2 CTC; see
+    # scratch/realign_words.py).  Starts still come from the .cond, so clips
+    # without a sidecar behave exactly as before.
+    timing_path = Path(base + ".word_timing.json")
+    if timing_path.exists() and not IGNORE_WORD_TIMING:
+        try:
+            td = json.loads(timing_path.read_text())
+            ends = np.asarray(td.get("end_f", []), dtype=np.int64)
+            new_starts = np.asarray(td.get("start_f", []), dtype=np.int64)
+            W0 = (int(np.asarray(cond["word_start_f"]).size)
+                  if "word_start_f" in cond else -1)
+            if (int(td.get("version", 0)) == 1 and W0 > 0
+                    and ends.size == W0 and new_starts.size == W0):
+                cond = dict(cond)
+                cond["word_start_f"] = torch.from_numpy(
+                    new_starts.astype(np.int32))
+                if USE_WORD_ENDS:
+                    cond["word_end_f"] = torch.from_numpy(
+                        ends.astype(np.int32))
+                    cond["word_end_source"] = str(timing_path)
+                # Anchors refitted to the new spans (scratch/recompute_anchors.py).
+                # Without them the plan keeps the .cond's anchors, which were
+                # fitted to the old spans and describe the wrong audio.
+                a_st = td.get("pitch_anchors_st")
+                a_pos = td.get("pitch_anchors_pos")
+                a_n = td.get("pitch_anchor_n")
+                if (a_st is not None and a_pos is not None and a_n is not None
+                        and len(a_st) == W0):
+                    cond["pitch_anchors_st"] = np.asarray(a_st, dtype=np.float32)
+                    cond["pitch_anchors_pos"] = np.asarray(a_pos, dtype=np.float32)
+                    cond["pitch_anchor_n"] = np.asarray(a_n, dtype=np.int64)
+                    cond["pitch_anchors_source"] = "word_timing"
+                    if "register_st" in td:
+                        cond["register_st"] = np.asarray(
+                            [float(td["register_st"])], dtype=np.float32)
+        except Exception:
+            pass
     n = code_length(codes)
     spec = None
+    f0 = None
     spec_path: Optional[Path] = None
     f0_path: Optional[Path] = None
     if with_spec:
         spec_path, f0_path = _stage1_siblings(codes)
         if spec_path is not None:
             spec = _load_tensor(spec_path)
+        if f0_path is not None:
+            f0 = _load_tensor(f0_path)
     stats = None
     if intensity_stats is not False:
         stats = (intensity_stats if isinstance(intensity_stats, dict)
                  else load_intensity_stats(intensity_stats))
     ref, scale = intensity_reference(stats, speaker)
-    plan = plan_from_cond(cond, _load_tensor(p), n, spec=spec,
+    plan = plan_from_cond(cond, _load_tensor(p), n, spec=spec, f0=f0,
                           speaker=-1 if speaker is None else int(speaker),
                           intensity_ref=ref, intensity_scale=scale)
     plan.meta = {"cond": str(cond_path), "codes": str(codes),

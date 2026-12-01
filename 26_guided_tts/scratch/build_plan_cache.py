@@ -95,6 +95,11 @@ def main() -> int:
             save_plan_cache(plan, cache_path(args.cache_dir, it["phone"]))
             built += 1
         except PlanError as exc:
+            # A stale entry from an older cache version would survive and make
+            # ``load_plan`` raise again inside a training worker; drop it.
+            cache = cache_path(args.cache_dir, it["phone"])
+            if cache.exists():
+                cache.unlink()
             msg = str(exc)
             if msg.startswith("word run"):
                 reasons["degenerate word run"] += 1

@@ -938,6 +938,80 @@ gain is real but small, and the low-data coverage cost is the reason to add a
 recovery path (ASR transcript + re-phonemize, or crop) before relying on
 drop-only for a low-data speaker.
 
+### Unspoken transcript tokens: "Traveler" and speaker labels (2026-11-29)
+
+Two token classes in `MasterDataset/genshin_full_eng_text.txt` have no
+counterpart in the recording, so the stage-2 text claims words the audio does
+not contain:
+
+* **`{NICKNAME}`** is the player-name placeholder; the generator maps it to
+  "Traveler".  The English VO voices that slot in only about half of the lines
+  -- the rest are recorded addressing the player without a name (the game
+  inserts the chosen name at runtime).
+* **Colour-wrapped speaker labels** (`<color=#37FFFF>Paimon: </color>`) in
+  multi-speaker lines.  They are scene metadata, never read out.  Lines that
+  carry a label *and* a name aligned only 29 % of the time (vs 92 % plain).
+
+Measured with `scratch/audit_nickname.py` (ASR of the original audio, aligned
+slot by slot): **2,066 `{NICKNAME}` lines, 51.3 % of slots voiced**; a control
+group of **643 lines with a literal "Traveler" is voiced 99.1 %**, so the
+classifier's false-negative rate is low.
+
+The repair is at the listing level, because that is what every downstream
+corpus reads:
+
+* `MasterDataset/genshin_text.py` now owns the normaliser (imported by
+  `gather2_text.py`); `strip_speaker_labels` defaults to **True**.
+* `gather2_text.py` no longer executes `mlp_main()` at import, `get_chars`
+  returns `sorted(...)` (set iteration order used to reorder every regenerated
+  listing, and with it every train/val split), and `genshin()` applies an
+  optional `genshin_nickname_decisions.json`.
+* `scratch/fix_genshin_listing.py --write --decisions ...` rewrites the existing
+  listing **in place, order-preserving**: **1,361 lines changed** (398 label
+  strips, 1,011 name drops, 48 both), 0 empty lines, 0 unexplained diffs.  The
+  per-line audit trail is `MasterDataset/genshin_text_changes.jsonl`.
+* The same script mirrors `filelists_2/genshin_full_eng_text_linux.txt`.
+
+Artifacts: `scratch/genshin_repair/{nickname_audit.jsonl,nickname_decisions.json,
+genshin_text_changes.jsonl,nickname_exceptions.json}`, `scratch/vendor/
+gather2_text.py.orig` (the pre-repair generator; MasterDataset is not
+version-controlled).  `filelists_2/genshin_full_eng_text.txt` is now a
+**symlink** to the canonical `MasterDataset/genshin_full_eng_text.txt`: it was a
+stale copy, and `load_references` (which globs `filelists_2/*.txt`) silently
+preferred it, so every WER reference and every re-alignment used the old text
+until it was synced.  **7 clips are exceptions**
+(`MasterDataset/genshin_text_exceptions.json`): their edited line cannot be
+re-aligned by `hints/build.py` (the g2pen tokenizer cannot reconstruct quotes /
+`[UNK]`), so they keep the published text and the fixer skips them.
+
+One trap found the hard way: the first name-drop implementation glued the
+remaining punctuation to the next token ("Traveler, look here." -> "look
+here." was right, but "Traveler,look here." came out of the sentinel-based
+`drop_slots` because the leading-punctuation regex matched the sentinel).  994
+lines were affected and had to be re-phonemized/re-aligned a second time.  The
+fixer now verifies that applying an edit only *deletes* words (the new word
+sequence must be a subsequence of the old), and the audit's `drop_slots` keeps
+leading punctuation in its own token.  Re-processing a second time cost ~25 min
+for 888 clips, so always run the fixer dry and check its diff count before
+touching the corpus.
+
+Reprocessing the affected clips (1,257 of the 1,361 are in the corpus; 888 of
+them were redone after the `drop_slots` bug above):
+`2_preprocess.py --only phones --phones_from transcript --no-filelists` on a
+subset filelist (the new `--no-filelists` flag stops a subset run from
+overwriting the corpus train/val split), then `hints/build.py --words --force`
+for the same subset, then delete their `word_timing.json` and re-run
+`26_guided_tts/scratch/realign_words.py`, then rebuild the plan caches.
+Phones-only rebuilds are idempotent (byte-identical `.phone_ids` for unchanged
+text, verified), and a 2-clip `--words` re-run changed only float16 pitch
+anchors, so the subset is safe.  `hints/build.py --allow-dropped-words` accepts
+the 4.6 % of edited clips whose forced alignment drops one word (the hard
+phone-sequence invariant still has to hold); without it those clips keep stale
+word fields.  Results: 1,251 + 887 conds with word fields consistent with the
+new phones, 0 inconsistent, 6 clips with no word fields (they had none before),
++190 usable plans across genshin+mlp, `plans_ctc_val` 4,857 clips, and the
+206 affected WER references re-audited (2 now use the ASR text, 0 dropped).
+
 ### Non-speech annotations (stage directions)
 
 The Genshin transcripts write nonverbal sounds as `*sigh*`, `*panting*`,

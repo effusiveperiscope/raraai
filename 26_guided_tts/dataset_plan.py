@@ -225,6 +225,7 @@ class PlanDataset(Dataset):
         skipped = {"no line": 0, "missing tensor": 0, "no cond/cache": 0,
                    "no cache": 0}
         seen: set[str] = set()
+        n_index = 0
         for line in self.filelist.read_text().splitlines():
             line = line.strip()
             if not line:
@@ -244,6 +245,8 @@ class PlanDataset(Dataset):
             if not (phone.exists() and codes.exists() and pitch.exists()):
                 skipped["missing tensor"] += 1
                 continue
+            index = n_index
+            n_index += 1
             cache = cache_path(self.cache_dir, phone)
             if not cache.exists():
                 if self.require_cache:
@@ -256,6 +259,7 @@ class PlanDataset(Dataset):
                 "phone": phone, "codes": codes, "pitch": pitch,
                 "sid": int(parts[3]),
                 "corpus": phone.parent.name,
+                "index": index,
             })
             if limit and len(self.items) >= limit:
                 break
@@ -323,7 +327,8 @@ class PlanDataset(Dataset):
             "sid": torch.tensor(sid, dtype=torch.long),
             "has_f0": torch.tensor(f0 is not None, dtype=torch.bool),
             "phone": str(item["phone"]),
-            "index": torch.tensor(idx, dtype=torch.long),
+            "index": torch.tensor(int(item.get("index", idx)),
+                                  dtype=torch.long),
         }
         return out
 
